@@ -131,6 +131,15 @@ class MockCausalLM(nn.Module):
         self.config = config
 
 
+class MockConditionalGenerationLM(nn.Module):
+    """Qwen3.5/3.6-style multimodal wrapper with a nested text backbone."""
+
+    def __init__(self, layers, config):
+        super().__init__()
+        self.model = types.SimpleNamespace(language_model=Inner(layers))
+        self.config = config
+
+
 # --- builders ---
 
 
@@ -145,6 +154,23 @@ def build_qwen3():
     )
     layers = [Qwen3Layer(moe=None), Qwen3Layer(moe=Qwen3MoeSparseMoeBlock())]
     return MockCausalLM(layers, cfg)
+
+
+def build_qwen35_conditional():
+    text_config = MockConfig(
+        num_experts=E,
+        num_experts_per_tok=K,
+        norm_topk_prob=True,
+    )
+    cfg = MockConfig(
+        model_type="qwen3_5_moe",
+        architectures=["Qwen3_5MoeForConditionalGeneration"],
+        text_config=text_config,
+    )
+    return MockConditionalGenerationLM(
+        [Qwen3Layer(moe=Qwen3MoeSparseMoeBlock())],
+        cfg,
+    )
 
 
 def build_mixtral():
@@ -207,6 +233,19 @@ def test_qwen3_slice_experts_and_update_config():
     adapter.update_config(q.config, 4, K)
     assert q.config.num_experts == 4
     assert q.config.num_experts_per_tok == 2
+
+
+def test_qwen35_conditional_layers_and_nested_config_update():
+    q = build_qwen35_conditional()
+    adapter = infer_model_adapter(q, q.config)
+    assert isinstance(adapter, Qwen3MoeModelAdapter)
+    assert len(adapter.layers(q)) == 1
+    assert adapter.identify_moe_layers(q) == [0]
+
+    adapter.update_config(q.config, 4, K)
+    assert q.config.text_config.num_experts == 4
+    assert q.config.text_config.num_experts_per_tok == K
+    assert not hasattr(q.config, "num_experts")
 
 
 def test_qwen3_setup_observer_with_dense_layer_zero():

@@ -132,6 +132,23 @@ def snapshot_memory() -> MemorySnapshot:
     )
 
 
+def select_auto_model_class(config: Any) -> Any:
+    """Choose the Hugging Face auto-model family for *config*.
+
+    REAP normally operates on causal LMs. Qwen3.5/3.6 multimodal checkpoints
+    instead declare a ``*ForConditionalGeneration`` wrapper whose text stack
+    lives below ``model.language_model``. Selecting the conditional family
+    preserves that wrapper while text-only calibration still supplies only
+    ``input_ids``.
+    """
+    from transformers import AutoModelForCausalLM, AutoModelForImageTextToText
+
+    architectures = getattr(config, "architectures", None) or ()
+    if any(str(name).endswith("ForConditionalGeneration") for name in architectures):
+        return AutoModelForImageTextToText
+    return AutoModelForCausalLM
+
+
 def _try_meta_parameter_count(cfg, *, trust_remote_code: bool) -> int | None:
     """Construct model metadata-only to get exact parameter count.
 
@@ -141,10 +158,12 @@ def _try_meta_parameter_count(cfg, *, trust_remote_code: bool) -> int | None:
     """
     try:
         from accelerate import init_empty_weights
-        from transformers import AutoModelForCausalLM
 
         with init_empty_weights(include_buffers=True):
-            model = AutoModelForCausalLM.from_config(cfg, trust_remote_code=trust_remote_code)
+            model = select_auto_model_class(cfg).from_config(
+                cfg,
+                trust_remote_code=trust_remote_code,
+            )
         return sum(p.numel() for p in model.parameters())
     except Exception as exc:
         logger.debug("Meta-parameter count unavailable: %s", exc)
@@ -438,10 +457,18 @@ def load_causal_lm(
     revision: str | None = None,
     local_files_only: bool = False,
 ) -> Any:
-    """``from_pretrained`` honoring a :class:`LoadPlan`."""
-    from transformers import AutoModelForCausalLM
+    """Load a text or conditional-generation LM honoring a :class:`LoadPlan`."""
+    from transformers import AutoConfig
 
+    config = AutoConfig.from_pretrained(
+        model_name,
+        trust_remote_code=trust_remote_code,
+        revision=revision,
+        local_files_only=local_files_only,
+    )
+    model_class = select_auto_model_class(config)
     kwargs: dict[str, Any] = {
+        "config": config,
         "device_map": plan.device_map,
         "torch_dtype": torch_dtype,
         "trust_remote_code": trust_remote_code,
@@ -455,14 +482,15 @@ def load_causal_lm(
         kwargs.setdefault("offload_state_dict", True)
 
     logger.info(
-        "Loading %s with residency=%s device_map=%s offload=%s (%s)",
+        "Loading %s via %s with residency=%s device_map=%s offload=%s (%s)",
         model_name,
+        model_class.__name__,
         plan.resolved,
         plan.device_map,
         plan.offload_folder,
         plan.reason,
     )
-    model = AutoModelForCausalLM.from_pretrained(model_name, **kwargs)
+    model = model_class.from_pretrained(model_name, **kwargs)
     model.eval()
     return model
 

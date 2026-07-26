@@ -99,6 +99,12 @@ def _config_value(
         value = getter(key) if use_get else getattr(config, key, None)
         if value is not None:
             return value
+
+    # Qwen3.5/3.6 conditional-generation configs keep text-model settings in
+    # ``text_config`` rather than on the multimodal wrapper config.
+    text_config = getter("text_config") if use_get else getattr(config, "text_config", None)
+    if text_config is not None and text_config is not config:
+        return _config_value(text_config, *keys, default=default)
     return default
 
 
@@ -139,17 +145,28 @@ def _positive_int(value: Any, name: str) -> int:
 
 
 def get_model_layers(model: Any) -> Sequence[Any]:
-    """Return decoder layers from a HuggingFace causal LM model."""
-    # HF convention: model.model.layers
+    """Return decoder layers from a HuggingFace text or multimodal LM model."""
+    # Standard causal-LM convention.
     layers = _lookup_attr_path(model, ("model", "layers"))
     if layers is not None:
         return layers
-    # Fallback: model.layers (some non-causal-LM models)
+    # Qwen3.5/3.6 conditional-generation wrapper: ``model`` contains a
+    # multimodal backbone whose text stack is ``language_model.layers``.
+    layers = _lookup_attr_path(model, ("model", "language_model", "layers"))
+    if layers is not None:
+        return layers
+    # Defensive fallback for callers that pass the multimodal backbone itself.
+    layers = _lookup_attr_path(model, ("language_model", "layers"))
+    if layers is not None:
+        return layers
+    # Some non-causal-LM models expose the stack directly.
     layers = _lookup_attr_path(model, ("layers",))
     if layers is not None:
         return layers
     raise ValueError(
-        "Could not find model layers. Expected model.model.layers or model.layers."
+        "Could not find model layers. Expected model.model.layers, "
+        "model.model.language_model.layers, model.language_model.layers, or "
+        "model.layers."
     )
 
 
@@ -370,13 +387,27 @@ class Qwen3MoeModelAdapter:
         num_experts: int,
         top_k: int,
     ) -> None:
-        """Patch config dict / PretrainedConfig after pruning."""
-        setattr(config, self.num_experts_config_attr(), num_experts)
+        """Patch config dict / PretrainedConfig after pruning.
+
+        Qwen3.5/3.6 conditional-generation wrappers serialize their text-MoE
+        settings under ``text_config``. Flat causal-LM configs remain supported.
+        """
+        text_config = _config_value(config, "text_config")
+        target = text_config if text_config is not None else config
         top_k = min(top_k, num_experts)
-        if hasattr(config, "num_experts_per_tok"):
-            config.num_experts_per_tok = top_k
-        if hasattr(config, "top_k"):
-            config.top_k = top_k
+
+        if isinstance(target, MutableMapping):
+            target[self.num_experts_config_attr()] = num_experts
+            target["num_experts_per_tok"] = top_k
+            if "top_k" in target:
+                target["top_k"] = top_k
+            return
+
+        setattr(target, self.num_experts_config_attr(), num_experts)
+        if hasattr(target, "num_experts_per_tok"):
+            target.num_experts_per_tok = top_k
+        if hasattr(target, "top_k"):
+            target.top_k = top_k
 
 
 class Qwen3_5MoeModelAdapter(Qwen3MoeModelAdapter):

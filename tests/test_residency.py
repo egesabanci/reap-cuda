@@ -17,6 +17,7 @@ from reap.residency import (
     plan_load,
     preflight_or_warn,
     resolve_residency,
+    select_auto_model_class,
     stream_save_pretrained,
     validate_residency,
 )
@@ -35,6 +36,20 @@ def _mem(
         gpu_total=gpu_total,
         gpu_available=gpu_available if gpu_available is not None else gpu_total,
     )
+
+
+class TestAutoModelSelection:
+    def test_uses_image_text_auto_class_for_conditional_wrapper(self):
+        config = type(
+            "Config",
+            (),
+            {"architectures": ["Qwen3_5MoeForConditionalGeneration"]},
+        )()
+        assert select_auto_model_class(config).__name__ == "AutoModelForImageTextToText"
+
+    def test_keeps_causal_auto_class_for_causal_lm(self):
+        config = type("Config", (), {"architectures": ["Qwen3MoeForCausalLM"]})()
+        assert select_auto_model_class(config).__name__ == "AutoModelForCausalLM"
 
 
 class TestValidate:
