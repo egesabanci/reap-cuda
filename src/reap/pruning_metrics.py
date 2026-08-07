@@ -33,6 +33,7 @@ PRUNING_STATE_KEYS = frozenset(
         "total_tokens",
         "expert_frequency",
         "pairwise_expert_frequency",
+        "pairwise_expert_cooccurrence",
         "ean_sum",
         "ean_mean",
         "reap",
@@ -47,9 +48,20 @@ MERGING_CRITERIA_KEYS = frozenset(
         "ttm_similarity_matrix",
         "characteristic_activation",
         "online_characteristic_activation_dist",
-        "router_logit_similiarity",  # sic: codebase misspelling
+        "router_logit_similiarity",  # legacy misspelling — kept for compat
+        "router_logit_similarity",  # canonical spelling
     }
 )
+
+# Canonical alias map for observation keys — allows loading old artifacts with typo.
+_ROUTER_LOGIT_SIMILARITY_ALIASES = {
+    "router_logit_similiarity": "router_logit_similarity",
+    "router_logit_similarity": "router_logit_similarity",
+}
+
+
+def canonical_router_similarity_key(key: str) -> str:
+    return _ROUTER_LOGIT_SIMILARITY_ALIASES.get(key, key)
 
 
 def resolve_compute_device(device: str | torch.device | None = None) -> torch.device:
@@ -70,6 +82,22 @@ class PreparedPruningBatch:
     num_tokens: torch.Tensor
     expert_frequency: torch.Tensor
     pairwise_expert_frequency: torch.Tensor
+    pairwise_expert_cooccurrence: torch.Tensor
+
+
+def _compute_pairwise_cooccurrence(
+    selected_experts: torch.Tensor, num_experts: int, device: torch.device
+) -> torch.Tensor:
+    """True co-routing counts: cooccurrence[i,j] = tokens where both i and j selected."""
+    co = torch.zeros(num_experts, num_experts, device=device, dtype=torch.long)
+    if selected_experts.numel() == 0:
+        return co
+    # selected_experts (T, k) -> one-hot (T, E) then co = one_hot.T @ one_hot
+    t = selected_experts.shape[0]
+    one_hot = torch.zeros(t, num_experts, device=device, dtype=torch.long)
+    one_hot.scatter_(1, selected_experts.to(torch.long), 1)
+    co = one_hot.T @ one_hot
+    return co
 
 
 def initialize_pruning_state(
@@ -85,6 +113,9 @@ def initialize_pruning_state(
         num_experts, device=device, dtype=torch.long
     )
     layer_state["pairwise_expert_frequency"] = torch.zeros(
+        num_experts, num_experts, dtype=torch.long, device=device
+    )
+    layer_state["pairwise_expert_cooccurrence"] = torch.zeros(
         num_experts, num_experts, dtype=torch.long, device=device
     )
     layer_state["ean_sum"] = torch.zeros(
@@ -172,9 +203,13 @@ def _prepare_pruning_batch(
         expert_frequency = torch.bincount(
             selected_experts.reshape(-1), minlength=num_experts
         ).to(device)
-    # Matches historical REAP semantics: freq_i + freq_j (not co-routing counts).
+    # Historical REAP semantics: outer-sum freq_i + freq_j (used for TTM denominator
+    # "tokens routed to either i or j"). True co-routing counts are stored separately.
     pairwise_expert_frequency = expert_frequency.unsqueeze(0) + expert_frequency.unsqueeze(
         1
+    )
+    pairwise_expert_cooccurrence = _compute_pairwise_cooccurrence(
+        selected_experts, num_experts, device
     )
 
     return PreparedPruningBatch(
@@ -184,6 +219,7 @@ def _prepare_pruning_batch(
         num_tokens=num_tokens,
         expert_frequency=expert_frequency,
         pairwise_expert_frequency=pairwise_expert_frequency,
+        pairwise_expert_cooccurrence=pairwise_expert_cooccurrence,
     )
 
 
@@ -274,6 +310,16 @@ def update_pruning_state(
     )
     layer_state["pairwise_expert_frequency"] = (
         layer_state["pairwise_expert_frequency"] + pruning_batch.pairwise_expert_frequency
+    )
+    if "pairwise_expert_cooccurrence" not in layer_state:
+        layer_state["pairwise_expert_cooccurrence"] = torch.zeros(
+            pruning_batch.pairwise_expert_cooccurrence.shape,
+            device=device,
+            dtype=torch.long,
+        )
+    layer_state["pairwise_expert_cooccurrence"] = (
+        layer_state["pairwise_expert_cooccurrence"]
+        + pruning_batch.pairwise_expert_cooccurrence
     )
 
     ean_sum = torch.zeros(num_experts, device=device, dtype=torch.float64)
@@ -393,11 +439,21 @@ def update_pruning_state_routed(
             selected_experts.reshape(-1), minlength=num_experts
         ).to(device)
     pairwise = expert_frequency.unsqueeze(0) + expert_frequency.unsqueeze(1)
+    cooccurrence = _compute_pairwise_cooccurrence(
+        selected_experts, num_experts, device
+    )
 
     layer_state["total_tokens"] = layer_state["total_tokens"] + num_tokens
     layer_state["expert_frequency"] = layer_state["expert_frequency"] + expert_frequency
     layer_state["pairwise_expert_frequency"] = (
         layer_state["pairwise_expert_frequency"] + pairwise
+    )
+    if "pairwise_expert_cooccurrence" not in layer_state:
+        layer_state["pairwise_expert_cooccurrence"] = torch.zeros(
+            cooccurrence.shape, device=device, dtype=torch.long
+        )
+    layer_state["pairwise_expert_cooccurrence"] = (
+        layer_state["pairwise_expert_cooccurrence"] + cooccurrence
     )
 
     if pair_out.numel() == 0:

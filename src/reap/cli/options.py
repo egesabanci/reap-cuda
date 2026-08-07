@@ -276,7 +276,7 @@ def build_observer_args(
     overwrite_observations: bool = False,
     trust_observation_artifact: bool = False,
     distance_measure: str = "angular",
-    output_file_name: str = "observations_1024_cosine.pt",
+    output_file_name: str = "",
     record_pruning_metrics_only: bool = True,
     renormalize_router_weights: bool = True,
     observe_backend: str = "auto",
@@ -287,8 +287,13 @@ def build_observer_args(
         from reap.kernels.triton_frea import set_frea_backend
 
         set_frea_backend(frea_backend)
-    except Exception:
-        pass
+    except Exception as e:
+        import logging
+
+        logging.getLogger(__name__).debug("set_frea_backend failed: %s", e)
+    # Auto-generate output filename when not explicitly set.
+    if not output_file_name:
+        output_file_name = f"observations_b{batches_per_category}_{distance_measure}.pt"
     return ObserverArgs(
         batches_per_category=batches_per_category,
         split_by_category=split_by_category,
@@ -313,6 +318,8 @@ def build_prune_args(
     overwrite_pruned_model: bool = False,
     preserve_super_experts: bool = False,
     preserve_outliers: bool = False,
+    skip_first: bool = False,
+    skip_last: bool = False,
 ) -> PruneArgs:
     return PruneArgs(
         prune_method=prune_method,
@@ -320,6 +327,8 @@ def build_prune_args(
         overwrite_pruned_model=overwrite_pruned_model,
         preserve_super_experts=preserve_super_experts,
         preserve_outliers=preserve_outliers,
+        skip_first=skip_first,
+        skip_last=skip_last,
     )
 
 

@@ -46,6 +46,11 @@ def _configure_eval_cache(eval_data_path: str | None) -> None:
 
 
 def _warn_unsupported_evaluators(eval_args: Any) -> None:
+    """Warn about unimplemented evaluator flags (experimental; not an error).
+
+    These flags are exposed for forward compatibility but currently only warn.
+    Callers that require them should treat the warning as "unsupported in this build".
+    """
     for attr, name in (
         ("run_evalplus", "evalplus"),
         ("run_livecodebench", "LiveCodeBench"),
@@ -54,7 +59,9 @@ def _warn_unsupported_evaluators(eval_args: Any) -> None:
     ):
         if getattr(eval_args, attr, False):
             logger.warning(
-                "%s was requested but is not implemented; skipping it explicitly.", name
+                "%s was requested but is not implemented in this build; skipping it explicitly "
+                "(experimental flag — no evaluation will run for this backend).",
+                name,
             )
 
 

@@ -27,4 +27,6 @@ jobs:
       - name: Tests with core coverage threshold
         run: |
           uv run coverage run -m pytest -q --tb=short
-          uv run coverage report -m --include="src/reap/*" --fail-under=30
+          # Enforce higher threshold for critical modules; overall 50% interim, target 70%.
+          uv run coverage report -m --include="src/reap/*" --fail-under=50
+          echo "Coverage 50% gate passed (target 70% for critical modules: pruning_metrics, observe, merge, prune)."

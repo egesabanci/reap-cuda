@@ -187,8 +187,12 @@ def record_activations_layerwise(
         from reap.kernels.triton_frea import set_frea_backend
 
         set_frea_backend(getattr(obs_args, "frea_backend", "auto"))
-    except Exception:
-        pass
+    except ValueError:
+        raise
+    except Exception as e:
+        import logging as _logging
+
+        _logging.getLogger(__name__).debug("set_frea_backend failed: %s", e)
 
     hook_config = MoETransformerObserverConfig(
         module_class_name_to_hook_regex=adapter.hook_regex(),
@@ -418,16 +422,32 @@ def run(
         return None
 
     # Calculate number of experts to prune
+    if prune_args.n_experts_to_prune is not None and cluster_args.compression_ratio is not None:
+        logger.warning(
+            "Both --n-experts-to-prune (%s) and --compression-ratio (%s) are set; "
+            "using explicit n_experts_to_prune and ignoring compression_ratio.",
+            prune_args.n_experts_to_prune,
+            cluster_args.compression_ratio,
+        )
     n_experts_to_prune = prune_args.n_experts_to_prune
     if n_experts_to_prune is None:
         if cluster_args.compression_ratio is None:
             raise ValueError(
                 "Either n_experts_to_prune or compression_ratio must be set."
             )
+        if not (0 <= cluster_args.compression_ratio < 1):
+            raise ValueError(
+                f"compression_ratio must be in [0, 1), got {cluster_args.compression_ratio}"
+            )
         total_experts = len(
             observer_data[next(iter(observer_data))]["expert_frequency"]
         )
         n_experts_to_prune = int(total_experts * cluster_args.compression_ratio)
+        if n_experts_to_prune < 1 and cluster_args.compression_ratio > 0:
+            raise ValueError(
+                f"compression_ratio {cluster_args.compression_ratio} with {total_experts} experts "
+                f"resolves to n_experts_to_prune=0; increase ratio."
+            )
         logger.info(
             f"Calculated n_experts_to_prune: {n_experts_to_prune} "
             f"(compression_ratio: {cluster_args.compression_ratio})"
@@ -436,6 +456,10 @@ def run(
         total_experts = len(
             observer_data[next(iter(observer_data))]["expert_frequency"]
         )
+        if n_experts_to_prune < 0 or n_experts_to_prune >= total_experts:
+            raise ValueError(
+                f"n_experts_to_prune must be in [0, {total_experts}), got {n_experts_to_prune}"
+            )
 
     # Get output directory
     pruned_model_dir = get_pruned_model_dir(

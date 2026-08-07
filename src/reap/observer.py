@@ -152,6 +152,8 @@ class BaseTransformerObserver(ABC):
             hook.remove()
         self.hooks = []
         free_cache()
+        if hasattr(self, "_current_attention_mask"):
+            self._current_attention_mask = None
         logger.debug("All hooks closed for %s.", self.model.__class__.__name__)
 
     def reset(self):
@@ -159,6 +161,8 @@ class BaseTransformerObserver(ABC):
         gc.collect()
         self.state = {}
         free_cache()
+        if hasattr(self, "_current_attention_mask"):
+            self._current_attention_mask = None
         logger.debug("Observer state reset for %s.", self.model.__class__.__name__)
 
     def save_state(self, file_path: str | pathlib.Path):
@@ -339,12 +343,15 @@ class MoETransformerObserver(BaseTransformerObserver):
                 device=device,
                 dtype=torch.float32,
             )
-            layer_state["router_logit_similiarity"] = OnlineStatsTracker(
+            # Store both spellings for backward compat; new code prefers canonical.
+            tracker = OnlineStatsTracker(
                 shape=(num_experts, num_experts),
                 count_shape=1,
                 device=device,
                 dtype=torch.float32,
             )
+            layer_state["router_logit_similiarity"] = tracker
+            layer_state["router_logit_similarity"] = tracker
 
         return layer_state
 
@@ -454,6 +461,10 @@ class MoETransformerObserver(BaseTransformerObserver):
                 self.state[layer_number]["router_logit_similiarity"].update(
                     router_logit_sim, num_tokens
                 )
+                # Keep canonical spelling in sync (same tracker object, but ensure both keys exist)
+                if "router_logit_similarity" in self.state[layer_number]:
+                    # Already same object; no duplicate update needed (shared tracker)
+                    pass
                 del router_logit_sim
 
                 self.state[layer_number]["characteristic_activation"].update(

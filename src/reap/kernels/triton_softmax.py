@@ -23,6 +23,9 @@ def softmax_rows(logits: torch.Tensor) -> torch.Tensor:
     """Row-wise softmax in fp32, matching ``F.softmax(..., dtype=torch.float32)``.
 
     Uses a Triton kernel on CUDA when available; otherwise pure PyTorch.
+    Triton path supports E <= 1024 (single tile). For E > 1024 the PyTorch
+    fallback is used; a multi-tile online softmax could be added if needed
+    for huge MoEs, but no current model exceeds this limit.
     """
     if logits.ndim != 2:
         raise ValueError(f"softmax_rows expects 2D logits, got {tuple(logits.shape)}")

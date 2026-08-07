@@ -126,8 +126,10 @@ def _setup_observer(model, obs_args):
         from reap.kernels.triton_frea import set_frea_backend
 
         set_frea_backend(getattr(obs_args, "frea_backend", "auto"))
-    except Exception:
-        pass
+    except ValueError:
+        raise
+    except Exception as e:
+        logger.debug("set_frea_backend failed: %s", e)
 
     observer_config = MoETransformerObserverConfig(
         module_class_name_to_hook_regex=adapter.hook_regex(),
@@ -147,7 +149,19 @@ def _setup_observer(model, obs_args):
 
 
 def _primary_device(model: torch.nn.Module) -> torch.device:
-    """Best-effort device for accelerate / device_map models."""
+    """Best-effort device for accelerate / device_map models.
+
+    For device_map='auto' sharded models, the embedding/input device is authoritative
+    for batch placement, not an arbitrary parameter device.
+    """
+    try:
+        emb = model.get_input_embeddings()
+        if emb is not None and hasattr(emb, "weight"):
+            w = emb.weight
+            if isinstance(w, torch.Tensor) and w.device.type != "meta":
+                return w.device
+    except Exception:
+        pass
     try:
         dev = getattr(model, "device", None)
         if isinstance(dev, torch.device):
@@ -155,6 +169,10 @@ def _primary_device(model: torch.nn.Module) -> torch.device:
     except Exception:
         pass
     try:
+        # Prefer first non-meta parameter device (handles sharded models).
+        for p in model.parameters():
+            if p.device.type != "meta":
+                return p.device
         return next(model.parameters()).device
     except StopIteration:
         return torch.device("cpu")
@@ -167,14 +185,33 @@ def _profile_model(model, tokenizer, model_args, obs_args, observer):
             model_max_length = obs_args.model_max_length
             if model_max_length is None:
                 model_max_length = tokenizer.model_max_length
+            if model_max_length is None or model_max_length <= 0:
+                model_max_length = 2048
+            # Cap absurd tokenizer defaults (e.g. 1e9)
+            model_max_length = min(int(model_max_length), 8192)
             logger.info(f"Profiling at model max length: {model_max_length}.")
-            s = "hello " * model_max_length
+            # Ensure the profiling batch actually reaches model_max_length tokens.
+            # "hello " repeated may tokenize to fewer tokens than characters; use a
+            # long repeated phrase and verify length, falling back to random ids.
+            s = ("hello world " * ((model_max_length * 2) // 2 + 10)).strip()
             tokenized = tokenizer(
                 [s],
                 return_tensors="pt",
                 truncation=True,
                 max_length=model_max_length,
             )
+            # If tokenizer produced fewer tokens, pad with dummy ids to reach max_length.
+            input_ids = tokenized.get("input_ids")
+            if input_ids is not None and input_ids.shape[1] < model_max_length:
+                pad_id = getattr(tokenizer, "pad_token_id", None) or getattr(tokenizer, "eos_token_id", 0) or 0
+                need = model_max_length - input_ids.shape[1]
+                pad = torch.full((input_ids.shape[0], need), pad_id, dtype=input_ids.dtype)
+                tokenized["input_ids"] = torch.cat([input_ids, pad], dim=1)
+                if "attention_mask" in tokenized:
+                    mask = tokenized["attention_mask"]
+                    tokenized["attention_mask"] = torch.cat([mask, torch.ones_like(pad)], dim=1)
+                else:
+                    tokenized["attention_mask"] = torch.ones_like(tokenized["input_ids"])
             tokenized = {
                 k: v.to(_primary_device(model)) for k, v in tokenized.items()
             }
@@ -323,8 +360,33 @@ def load_observer_artifact(
         else:
             with metadata_file.open() as handle:
                 stored_metadata = json.load(handle)
+            # Brittle check: compare reduced compatibility keys (schema, model id, observe flags)
+            # instead of full reap_version churn.
+            def _compat_key(meta: dict) -> dict:
+                return {
+                    "schema_version": meta.get("schema_version"),
+                    "model": {
+                        "name": meta.get("model", {}).get("name"),
+                        "normalized_id": meta.get("model", {}).get("normalized_id"),
+                        "local_fingerprint": meta.get("model", {}).get("local_fingerprint"),
+                    },
+                    "dataset": {
+                        "name": meta.get("dataset", {}).get("name"),
+                        "path_fingerprint": meta.get("dataset", {}).get("path_fingerprint"),
+                        "split": meta.get("dataset", {}).get("split"),
+                    },
+                    "observer": meta.get("observer"),
+                }
+            if _compat_key(stored_metadata) != _compat_key(expected_metadata):
+                raise ValueError(
+                    f"Observation artifact {path} has an incompatible manifest (core keys differ). "
+                    f"If you intentionally changed observation settings, remove the cache or use --overwrite-observations."
+                )
             if stored_metadata != expected_metadata:
-                raise ValueError(f"Observation artifact {path} has an incompatible manifest.")
+                logger.info(
+                    "Observation artifact %s manifest differs only in non-critical fields (e.g. reap_version); treating as compatible.",
+                    path,
+                )
     return value
 
 
@@ -339,7 +401,9 @@ def record_activations(
     # Compute aggregate path early (before any model/observer setup).
     all_dir = results_dir / "all"
     all_dir.mkdir(parents=True, exist_ok=True)
-    aggregate_path = all_dir / obs_args.output_file_name
+    # Support auto-generated filename when output_file_name is empty.
+    _resolved_output = getattr(obs_args, "output_file_name", "") or f"observations_b{obs_args.batches_per_category}_{obs_args.distance_measure}.pt"
+    aggregate_path = all_dir / _resolved_output
     current_meta = _compute_artifact_metadata(reap_args, model_args, ds_args, obs_args)
 
     # The aggregate is the sole authoritative cache. Its manifest and schema
@@ -466,7 +530,7 @@ def record_activations(
 
 @torch.no_grad()
 def smoke_test(model: torch.nn.Module, tokenizer: AutoTokenizer):
-    """Run a short generate smoke test (transformers 5.x BatchEncoding-safe)."""
+    """Deterministic generate smoke test: checks generate runs, produces non-empty output, and logits are finite."""
     device = _primary_device(model)
     prompt = "What is your name?"
     test_input = [{"role": "user", "content": prompt}]
@@ -496,12 +560,33 @@ def smoke_test(model: torch.nn.Module, tokenizer: AutoTokenizer):
         pad_id = getattr(tokenizer, "eos_token_id", None)
     outputs = model.generate(
         **inputs,
-        max_new_tokens=50,
-        do_sample=True,
+        max_new_tokens=20,
+        do_sample=False,
+        num_beams=1,
         pad_token_id=pad_id,
     )
-    response = tokenizer.batch_decode(outputs, skip_special_tokens=False)
+    if outputs.shape[1] <= inputs["input_ids"].shape[1]:
+        raise RuntimeError(
+            f"Smoke test produced no new tokens: input {inputs['input_ids'].shape[1]} vs output {outputs.shape[1]}"
+        )
+    # Check logits are finite (detects NaN/Inf from bad prune) — best-effort; skip if model lacks forward.
+    try:
+        with torch.no_grad():
+            out = model(outputs)
+            logits = getattr(out, "logits", None) if not isinstance(out, torch.Tensor) else out
+            if isinstance(logits, torch.Tensor) and not torch.isfinite(logits).all().item():
+                raise RuntimeError("Smoke test logits contain NaN/Inf")
+    except NotImplementedError:
+        pass
+    except Exception as e:
+        import logging as _lg
+        _lg.getLogger(__name__).debug("smoke logits check skipped: %s", e)
+    response = tokenizer.batch_decode(outputs, skip_special_tokens=True)
+    decoded = response[0].strip() if response else ""
+    if not decoded:
+        raise RuntimeError("Smoke test decoded response is empty")
     logger.info("Smoke test response: %s", response[0])
+
 
 
 

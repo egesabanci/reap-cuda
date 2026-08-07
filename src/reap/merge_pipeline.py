@@ -139,26 +139,44 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
-def get_super_expert_indices(observer_data, include_last_layers: bool = False):
-    """Identify high-activation "super experts" to exclude from merging."""
+def get_super_expert_indices(
+    observer_data, include_last_layers: bool = False, layer_fraction: float = 0.75
+):
+    """Identify high-activation "super experts" to exclude from merging.
+
+    When ``include_last_layers`` is False, only the first ``layer_fraction``
+    of layers are considered (default 0.75, i.e. first 75%). This heuristic
+    preserves early-layer super experts while allowing later layers to merge.
+    Overridden via ``layer_fraction`` for configurability (env ``REAP_SUPER_EXPERT_FRACTION``).
+    """
+    import os
+
     logger.info("Identifying super experts to preserve...")
+    try:
+        env_frac = float(os.environ.get("REAP_SUPER_EXPERT_FRACTION", str(layer_fraction)))
+        if 0 < env_frac <= 1:
+            layer_fraction = env_frac
+    except Exception:
+        pass
     quantile = 99.5
     times = 10
     all_max_activations = [layer["max_activations"] for layer in observer_data.values()]
-    num_layers = len(all_max_activations)
+    total_layers = len(all_max_activations)
     all_max_activations = torch.cat(all_max_activations).flatten()
     percentile_threshold = torch.quantile(all_max_activations, quantile / 100.0).item()
     abs_threshold = all_max_activations.max().item() / times
     final_threshold = max(percentile_threshold, abs_threshold)
-    all_max_activations = all_max_activations.reshape(num_layers, -1)
+    all_max_activations = all_max_activations.reshape(total_layers, -1)
     super_experts_mask = all_max_activations > final_threshold
     if not include_last_layers:
         logger.info(
-            "Only considering first 75% of layers for super expert "
-            "identification since singleton_outlier_experts is False"
+            "Only considering first %.0f%% of layers for super expert "
+            "identification since singleton_outlier_experts is False (fraction=%.2f)",
+            layer_fraction * 100,
+            layer_fraction,
         )
-        num_layers = int(num_layers * 0.75)
-        super_experts_mask[num_layers:, :] = False
+        cutoff = int(total_layers * layer_fraction)
+        super_experts_mask[cutoff:, :] = False
     super_expert_idx = torch.argwhere(super_experts_mask)
     logger.info(
         f"Identified {super_experts_mask.sum().item()} super experts "
@@ -256,7 +274,10 @@ def cluster(
         routed_ca = None
         with contextlib.suppress(KeyError):
             routed_ca = data[layer]["routed_characteristic_activation"]
-        router_logits = data[layer]["router_logit_similiarity"]
+        # Support both legacy typo and canonical spelling.
+        router_logits = data[layer].get("router_logit_similarity")
+        if router_logits is None:
+            router_logits = data[layer].get("router_logit_similiarity")
 
         expert_similarity_scores = {
             "ttm": ttm_sim_matrix,
@@ -446,13 +467,25 @@ def save_merged_model(
     logger.info("Saving merged model...")
     merged_model_dir.mkdir(parents=True, exist_ok=True)
     start = time.time()
-    from reap.residency import stream_save_pretrained
+    from reap.residency import host_memory_bytes, stream_save_pretrained
 
     # Prefer GPU/device stream save (strip accelerate hooks) so low-RAM hosts
     # do not materialize a full CPU state dict.
     if safe_serialization:
         stream_save_pretrained(model, merged_model_dir)
     else:
+        # Unsafe save materializes full CPU state dict → OOM on 16GiB hosts.
+        try:
+            host_total, host_avail = host_memory_bytes()
+            if host_avail < 8 * 1024**3:
+                logger.warning(
+                    "save_as_tied_params requires safe_serialization=False which materializes "
+                    "a full CPU state dict and may OOM (host avail %.1f GiB < 8 GiB). "
+                    "Consider using streaming safetensors without tied params.",
+                    host_avail / 1024**3,
+                )
+        except Exception:
+            pass
         model.save_pretrained(merged_model_dir, safe_serialization=False)
     if tokenizer is not None:
         tokenizer.save_pretrained(merged_model_dir)

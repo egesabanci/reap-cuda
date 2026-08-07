@@ -7,9 +7,19 @@ Throughput vs memory on shared-mem-bound GPUs
 ---------------------------------------------
 * **auto** (default): one-shot empirical probe (Triton vs cuBLAS PyTorch) per
   ``(device, H, I)``, memoize the winner for the rest of the process.
+  Probe assumes quiet GPU / default stream; on noisy multi-tenant or
+  multi-stream GPUs timings may reflect contention rather than kernel
+  efficiency. Pin with ``--frea-backend triton|pytorch`` or
+  ``REAP_FREA_PROBE=0`` for deterministic choice.
 * **triton**: force Triton when tiles fit (uses device SM default + opt-in;
   on L4 that is typically up to 128×64 for large H/I — **not** 128×128).
 * **pytorch**: force grouped ``F.linear`` path (max throughput on many L4/T4s).
+
+Probe notes:
+  Probe runs on ``torch.cuda.current_stream(device)`` with CUDA events when
+  available. Concurrent streams or noisy neighbors can mis-choose; the result
+  is memoized per ``(device, H, I, tile)``. Use ``REAP_FREA_BACKEND`` or CLI
+  to override.
 
 Set via :func:`set_frea_backend`, env ``REAP_FREA_BACKEND``, or CLI
 ``--frea-backend``. Ops guide: ``docs/frea-throughput.md``.
@@ -610,6 +620,21 @@ def _frea_triton_impl(
     num_warps = 4 if h <= 1024 else 8
     if block_h <= 64:
         num_warps = max(num_warps, 8)
+    # Arch-aware num_stages: Hopper/Ada can benefit from deeper pipeline; allow env override.
+    _default_stages = 2
+    try:
+        if flat_input.is_cuda:
+            major, _ = torch.cuda.get_device_capability(flat_input.device)
+            if major >= 9:
+                _default_stages = 3
+            elif major >= 8:
+                _default_stages = 2
+    except Exception:
+        pass
+    try:
+        num_stages = int(os.environ.get("REAP_FREA_NUM_STAGES", str(_default_stages)))
+    except Exception:
+        num_stages = _default_stages
 
     # Bulk-transfer CSR offsets to host once (avoids O(E) scalar .item() syncs).
     offsets_host = expert_offsets.detach().to("cpu", dtype=torch.long).tolist()
@@ -647,7 +672,7 @@ def _frea_triton_impl(
             BLOCK_H=block_h,
             BLOCK_I=block_i,
             num_warps=num_warps,
-            num_stages=2,
+            num_stages=num_stages,
         )
         out[start:end].copy_(y_fp32.to(dtype=out.dtype))
 

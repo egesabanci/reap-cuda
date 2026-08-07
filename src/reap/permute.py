@@ -110,6 +110,10 @@ class ExpertPermuter(ABC):
     def _run_assertions(
         self, permuted_expert, orig_expert, cost_matrix_np, row_ind, col_ind
     ):
+        """Strict by default: failed permutation invariants now raise; set REAP_PERMUTE_STRICT=0 to warn-only."""
+        import os
+
+        strict = os.environ.get("REAP_PERMUTE_STRICT", "1").lower() not in {"0", "false", "no", "off"}
         try:
             assert_invariance(permuted_expert, orig_expert, self.model_attrs)
             assert_not_equal(permuted_expert, orig_expert, self.model_attrs)
@@ -119,9 +123,10 @@ class ExpertPermuter(ABC):
                 f"Permuted cost {permuted_cost} should be less than or equal to original cost {original_cost}."
             )
         except AssertionError as e:
+            if strict:
+                raise RuntimeError(f"Permutation invariant failed: {e}") from e
             logger.warning(f"Assertion failed during permutation: {e}")
             print(e)
-            pass
 
 
 class WeightMatchingPermuter(ExpertPermuter):

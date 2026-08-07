@@ -2,6 +2,12 @@ name: GPU / Triton
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/reap/kernels/**"
+      - "tests/test_triton_kernels.py"
+      - "tests/test_kernel_parity_bmm.py"
   schedule:
     - cron: "17 3 * * 1"
 

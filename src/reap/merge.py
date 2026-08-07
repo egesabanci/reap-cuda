@@ -215,7 +215,7 @@ class MoEExpertMerger:
         tensor_weights: torch.Tensor | None = None,
         **kwargs,
     ) -> nn.Module:
-        if getattr(kwargs, "base_tensor", None) is not None:
+        if kwargs.get("base_tensor", None) is not None:
             raise ValueError(
                 "The frequency weighted average merge does not support a base tensor."
             )
@@ -225,9 +225,12 @@ class MoEExpertMerger:
         tensor_list = torch.stack(
             [t * tensor_weights[idx] for idx, t in enumerate(tensors)], dim=0
         )
-        merged_tensor = torch.sum(tensor_list, dim=0) / (
-            torch.sum(tensor_weights, dim=0) + FP32_EPS
-        )
+        sum_w = torch.sum(tensor_weights)
+        # Avoid FP32_EPS dominating near-zero weight sums: only use eps when sum is exactly zero.
+        if sum_w.abs().item() < 1e-12:
+            # Fall back to uniform average when weights sum to ~0.
+            return torch.stack(tensors, dim=0).mean(dim=0)
+        merged_tensor = torch.sum(tensor_list, dim=0) / sum_w
         return merged_tensor
 
     @staticmethod
@@ -240,9 +243,13 @@ class MoEExpertMerger:
         scaling: float = 1.0,
         **kwargs,
     ) -> torch.Tensor:
+        """TIES merge: select_top_k is a per-tensor fraction (applied to each task
+        vector's flattened length independently). E.g. gate (2048) and down (1024)
+        keep floor(2048*0.1) and floor(1024*0.1) params respectively, not a global budget.
+        """
         tvs = [base_tensor - t for t in tensors]
 
-        # mag prune
+        # mag prune — per-tensor top-k (TIES paper per-layer convention)
         if select_top_k < 1:
             top_k = int(len(base_tensor.flatten()) * select_top_k)
             for idx, tv in enumerate(tvs):

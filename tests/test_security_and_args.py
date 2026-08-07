@@ -32,6 +32,12 @@ def test_model_loader_propagates_explicit_trust_and_offline_controls(monkeypatch
         captured.update(kwargs)
         return FakeModel()
 
+    def fake_config(_name, **kwargs):
+        captured.update(kwargs)
+        # Minimal config that selects CausalLM
+        return type("Cfg", (), {"architectures": ["Qwen3MoeForCausalLM"]})()
+
+    monkeypatch.setattr("transformers.AutoConfig.from_pretrained", fake_config)
     monkeypatch.setattr("transformers.AutoModelForCausalLM.from_pretrained", fake_load)
     plan = LoadPlan("gpu_full", "auto", True, None, True, True, "test")
     load_causal_lm(

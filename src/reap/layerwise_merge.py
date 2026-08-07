@@ -175,8 +175,12 @@ def record_activations_layerwise_merge(
         from reap.kernels.triton_frea import set_frea_backend
 
         set_frea_backend(getattr(obs_args, "frea_backend", "auto"))
-    except Exception:
-        pass
+    except ValueError:
+        raise
+    except Exception as e:
+        import logging as _logging
+
+        _logging.getLogger(__name__).debug("set_frea_backend failed: %s", e)
 
     hook_config = MoETransformerObserverConfig(
         module_class_name_to_hook_regex=adapter.hook_regex(),

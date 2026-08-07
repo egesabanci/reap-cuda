@@ -21,16 +21,27 @@ import torch.nn.functional as F
 
 _CACHED_MOE_ID: int | None = None
 _CACHED_STACK: dict[str, Any] | None = None
+_CACHED_MOE_REF: Any | None = None
 # Full-observer path hooks every MoE each batch. Keep at most one entry so
 # stacked weights do not accumulate across layers (tight-VRAM OOM guard).
 
 
 def free_cache(moe: nn.Module | None = None) -> None:
     """Drop the stacked-weight cache (after a layer finishes calibrating)."""
-    global _CACHED_MOE_ID, _CACHED_STACK
-    if moe is None or id(moe) == _CACHED_MOE_ID:
+    global _CACHED_MOE_ID, _CACHED_STACK, _CACHED_MOE_REF
+    if moe is None:
         _CACHED_MOE_ID = None
         _CACHED_STACK = None
+        _CACHED_MOE_REF = None
+        return
+    if id(moe) == _CACHED_MOE_ID and _CACHED_MOE_REF is moe:
+        _CACHED_MOE_ID = None
+        _CACHED_STACK = None
+        _CACHED_MOE_REF = None
+    elif _CACHED_MOE_REF is not None and _CACHED_MOE_REF is not moe:
+        # Stale id reuse: a new object reused the same id after GC. Keep cache
+        # for the live object; do not evict on id collision with different object.
+        pass
 
 
 def cache_size() -> int:
@@ -64,8 +75,10 @@ def get_stacked_expert_weights(
 
     Single-entry cache per process — at most one MoE's stacked weights are
     retained so the full-observer path cannot pin every layer's stacks.
+    Uses both id() and object identity to avoid stale hits after GC id reuse;
+    callers should use try/finally + free_cache(moe) to guarantee eviction.
     """
-    global _CACHED_MOE_ID, _CACHED_STACK
+    global _CACHED_MOE_ID, _CACHED_STACK, _CACHED_MOE_REF
 
     # Resolve caller omissions against the canonical source-weight
     # representation of this MoE layer, so that an omitted device/dtype can
@@ -83,7 +96,7 @@ def get_stacked_expert_weights(
     )
     requested_dtype = dtype if dtype is not None else source_weight.dtype
 
-    if _CACHED_STACK is not None and id(moe) == _CACHED_MOE_ID:
+    if _CACHED_STACK is not None and id(moe) == _CACHED_MOE_ID and _CACHED_MOE_REF is moe:
         cached_device = _CACHED_STACK["_resolved_device"]
         cached_dtype = _CACHED_STACK["_resolved_dtype"]
         # A cache hit requires an exact match on the fully resolved
@@ -95,11 +108,13 @@ def get_stacked_expert_weights(
         # Representation mismatch (device or dtype changed) — rebuild.
         _CACHED_MOE_ID = None
         _CACHED_STACK = None
+        _CACHED_MOE_REF = None
 
     # Evict stale entry before building a new stack (OOM guard for full observe).
     if _CACHED_STACK is not None:
         _CACHED_MOE_ID = None
         _CACHED_STACK = None
+        _CACHED_MOE_REF = None
 
     if attrs["fused"]:
         exps = getattr(moe, attrs["experts"])
@@ -150,6 +165,7 @@ def get_stacked_expert_weights(
     }
     _CACHED_MOE_ID = id(moe)
     _CACHED_STACK = stacked
+    _CACHED_MOE_REF = moe
     return stacked
 
 

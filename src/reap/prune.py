@@ -50,7 +50,15 @@ def _resolve_saliency(
     *,
     model_device: torch.device | str,
 ) -> torch.Tensor:
-    """Map CLI prune_method to a per-expert saliency vector (lower = prune first)."""
+    """Map CLI prune_method to a per-expert saliency vector (lower = prune first).
+
+    Notes:
+        * ``ean_ca`` is the L2 norm of the *mean* routed activation (characteristic
+          activation). This is ``norm(mean(activations))``, not ``mean(norm(activations))``
+          as in ``ean_mean``/``reap``. The two rank differently; ``ean_ca`` captures
+          direction/mean magnitude while ``ean_mean`` captures per-token magnitude.
+          See ``pruning_metrics.update_pruning_state_routed(compute_routed_ca=True)``.
+    """
     if prune_method == "ean_ca":
         rca = layer_data.get("routed_characteristic_activation")
         if rca is None:
@@ -59,11 +67,17 @@ def _resolve_saliency(
                 "observer with --record_pruning_metrics_only False "
                 "(or use a merge-mode calibration)."
             )
-        num_experts = rca.shape[0]
-        ean = torch.zeros(num_experts, device=model_device, dtype=torch.float32)
-        for i in range(num_experts):
-            ean[i] = torch.linalg.norm(rca[i].float(), dim=-1).sum()
-        return ean
+        # rca is (E, H) mean activation per expert; ean_ca is ||rca||_2 per expert.
+        # This is norm-of-mean, not mean-of-norm (ean_mean).
+        rca_t = rca.float().to(device=model_device)
+        if rca_t.ndim == 2:
+            ean = torch.linalg.norm(rca_t, dim=-1)
+        else:
+            num_experts = rca_t.shape[0]
+            ean = torch.zeros(num_experts, device=model_device, dtype=torch.float32)
+            for i in range(num_experts):
+                ean[i] = torch.linalg.norm(rca_t[i].float(), dim=-1).sum()
+        return ean.to(device=model_device)
 
     key = PRUNE_METHOD_KEY_MAP.get(prune_method, prune_method)
     saliency_data = layer_data.get(key)
@@ -77,6 +91,43 @@ def _resolve_saliency(
     return saliency_data.to(device=model_device)
 
 
+def validate_model_for_prune(model, adapter, observer_data) -> None:
+    """Early validation for prune inputs (top_k, heterogeneous counts, weight shapes)."""
+    layers = adapter.layers(model)
+    moe_layers = adapter.identify_moe_layers(model)
+    if not moe_layers:
+        raise ValueError("No MoE layers found for adapter %s" % adapter.adapter_name)
+    # Check heterogeneous expert counts before global prune (must be uniform).
+    expert_counts = set()
+    for lid in moe_layers:
+        cfg = adapter.get_layer_config(layers[lid], model.config)
+        expert_counts.add(cfg.num_experts)
+    if len(expert_counts) > 1:
+        raise ValueError(
+            f"Heterogeneous MoE layers have different expert counts {expert_counts}; "
+            f"global prune requires uniform counts per layer."
+        )
+    # Check W_* shapes via F4 (single stack) for first MoE—fails early with actionable error.
+    try:
+        from reap.kernels.weight_cache import get_stacked_expert_weights
+
+        first_moe = adapter.get_moe(layers[moe_layers[0]])
+        stacked = get_stacked_expert_weights(first_moe, adapter, device=torch.device("cpu"))
+        e, i_dim, h = stacked["W_gate"].shape
+        if stacked["W_up"].shape != (e, i_dim, h) or stacked["W_down"].shape != (e, h, i_dim):
+            raise ValueError(
+                f"W_* shape mismatch: gate {tuple(stacked['W_gate'].shape)} up {tuple(stacked['W_up'].shape)} down {tuple(stacked['W_down'].shape)}"
+            )
+        from reap.kernels.weight_cache import free_cache
+
+        free_cache(first_moe)
+    except Exception as e:
+        if isinstance(e, ValueError):
+            raise
+        # Non-fatal for validation; log.
+        logger.debug("validate_model_for_prune weight shape check skipped: %s", e)
+
+
 def apply_pruning(
     observer_data,
     model,
@@ -88,6 +139,9 @@ def apply_pruning(
     Does **not** write any files. After this call the model is pruned but
     still in its current device placement.  Call ``publish_pruned_model``
     (after a smoke test) to persist weights.
+
+    Compression is expert-level only (no layer dropping). Skipped layers via
+    ``skip_first``/``skip_last`` keep all experts (identity).
     """
     adapter = infer_model_adapter(model, model.config)
     if adapter is None:
@@ -96,6 +150,8 @@ def apply_pruning(
             f"{model.__class__.__name__}. REAP currently supports Qwen3-MoE, "
             "Llama4-MoE, LFM2-MoE, and Mixtral-style architectures."
         )
+    # Early validation (heterogeneous, shapes, etc.)
+    validate_model_for_prune(model, adapter, observer_data)
     layers = adapter.layers(model)
     model_device = next(model.parameters()).device
 
@@ -121,9 +177,23 @@ def apply_pruning(
             int(super_idx.shape[0]),
         )
 
+    # Handle skip_first/last for prune (mirrors merge clustering identity clusters).
+    # Historically prune touched all layers; now respects skip flags.
+    sorted_layers = sorted(observer_data.keys())
+    skip_set: set[int] = set()
+    if getattr(prune_args, "skip_first", False) and sorted_layers:
+        skip_set.add(sorted_layers[0])
+    if getattr(prune_args, "skip_last", False) and sorted_layers:
+        skip_set.add(sorted_layers[-1])
+    if skip_set:
+        logger.info("Skipping prune for layers %s due to skip_first/last", sorted(skip_set))
+
     # Compute per-layer capacity to determine a single uniform prune count.
+    # Skipped layers are excluded from capacity calculation (they keep all experts).
     capacity: dict[int, int] = {}
     for layer in observer_data:
+        if layer in skip_set:
+            continue
         num_experts = observer_data[layer]["expert_frequency"].shape[0]
         if layer in protected:
             protected_count = len({e for e in protected[layer] if 0 <= e < num_experts})
@@ -132,20 +202,28 @@ def apply_pruning(
         max_possible = num_experts - protected_count - 1  # always leave >= 1
         capacity[layer] = max(0, max_possible)
 
-    effective_n_prune = min(n_experts_to_prune, *capacity.values())
-    if effective_n_prune < n_experts_to_prune:
-        constrained = [l for l, c in capacity.items() if c < n_experts_to_prune]
-        logger.warning(
-            "Requested %d pruned but layers %s can only accommodate %d; "
-            "using %d so all layers keep the same number of experts.",
-            n_experts_to_prune,
-            constrained,
-            min(capacity.values()),
-            effective_n_prune,
-        )
+    if capacity:
+        effective_n_prune = min(n_experts_to_prune, *capacity.values())
+        if effective_n_prune < n_experts_to_prune:
+            constrained = [l for l, c in capacity.items() if c < n_experts_to_prune]
+            logger.warning(
+                "Requested %d pruned but layers %s can only accommodate %d; "
+                "using %d so all layers keep the same number of experts.",
+                n_experts_to_prune,
+                constrained,
+                min(capacity.values()),
+                effective_n_prune,
+            )
+    else:
+        effective_n_prune = 0
+        logger.info("All MoE layers skipped; no pruning applied.")
 
     retained_expert_indicies = None
     for layer in tqdm(observer_data, "Pruning layers..."):
+        if layer in skip_set:
+            num_experts = observer_data[layer]["expert_frequency"].shape[0]
+            retained_expert_indicies = list(range(num_experts))
+            continue
         num_experts = observer_data[layer]["expert_frequency"].shape[0]
         saliency = _resolve_saliency(
             observer_data[layer], prune_args.prune_method, model_device=model_device
@@ -421,16 +499,37 @@ def run(
     total_experts = len(
         observer_data[next(iter(observer_data))]["expert_frequency"]
     )
+    if prune_args.n_experts_to_prune is not None and cluster_args.compression_ratio is not None:
+        logger.warning(
+            "Both --n-experts-to-prune (%s) and --compression-ratio (%s) are set; "
+            "using explicit n_experts_to_prune and ignoring compression_ratio.",
+            prune_args.n_experts_to_prune,
+            cluster_args.compression_ratio,
+        )
     n_experts_to_prune = prune_args.n_experts_to_prune
     if n_experts_to_prune is None:
         if cluster_args.compression_ratio is None:
             raise ValueError(
                 "Either n_experts_to_prune or compression_ratio must be set for pruning."
             )
+        if not (0 <= cluster_args.compression_ratio < 1):
+            raise ValueError(
+                f"compression_ratio must be in [0, 1), got {cluster_args.compression_ratio}"
+            )
         n_experts_to_prune = int(total_experts * cluster_args.compression_ratio)
+        if n_experts_to_prune < 1 and cluster_args.compression_ratio > 0:
+            raise ValueError(
+                f"compression_ratio {cluster_args.compression_ratio} with {total_experts} experts "
+                f"resolves to n_experts_to_prune=0; increase ratio or use --n-experts-to-prune >=1."
+            )
         logger.info(
             f"Calculated n_experts to prune: {n_experts_to_prune} from compression_ratio: {cluster_args.compression_ratio}"
         )
+    else:
+        if n_experts_to_prune < 0 or n_experts_to_prune >= total_experts:
+            raise ValueError(
+                f"n_experts_to_prune must be in [0, {total_experts}), got {n_experts_to_prune}"
+            )
 
     pruned_model_dir = get_pruned_model_dir(
         results_dir,

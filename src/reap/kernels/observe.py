@@ -76,22 +76,24 @@ def _loop_activations(
         (num_experts, *flat_input.shape), device=device, dtype=flat_input.dtype
     )
 
-    if fused:
-        stacked = get_stacked_expert_weights(moe, adapter, device=device)
-        W_gate, W_up, W_down = stacked["W_gate"], stacked["W_up"], stacked["W_down"]
-        for e in range(num_experts):
-            mask = (selected_experts == e).any(dim=-1)
-            if not bool(mask.any()):
-                continue
-            xe = flat_input[mask]
-            g = F.linear(xe, W_gate[e])
-            u = F.linear(xe, W_up[e])
-            activations[e, mask] = F.linear(act_fn(g) * u, W_down[e])
-    else:
-        for idx, expert in enumerate(moe.experts):
-            activations[idx] = expert(flat_input).to(device)
-
-    free_cache(moe)
+    stacked = None
+    try:
+        if fused:
+            stacked = get_stacked_expert_weights(moe, adapter, device=device)
+            W_gate, W_up, W_down = stacked["W_gate"], stacked["W_up"], stacked["W_down"]
+            for e in range(num_experts):
+                mask = (selected_experts == e).any(dim=-1)
+                if not bool(mask.any()):
+                    continue
+                xe = flat_input[mask]
+                g = F.linear(xe, W_gate[e])
+                u = F.linear(xe, W_up[e])
+                activations[e, mask] = F.linear(act_fn(g) * u, W_down[e])
+        else:
+            for idx, expert in enumerate(moe.experts):
+                activations[idx] = expert(flat_input).to(device)
+    finally:
+        free_cache(moe)
     return activations, selected_experts, router_logits, selected_router_weights
 
 
@@ -170,11 +172,11 @@ def observe_moe_batch(
         raise ValueError("Cannot find router on MoE module")
 
     # Model-agnostic: use native router when softmax+topk would be wrong.
+    include_full = not record_pruning_metrics_only
     if prefers_native_router(moe, adapter):
         # Prune-only routed paths consume pair_router_w / selected_experts / CSR
         # only; skip the (T, E) full normalization allocation when merge/merge-
         # criteria metrics are not requested.
-        include_full = not record_pruning_metrics_only
         router_logits_full, router_pairs = f5_router_from_module(
             moe,
             adapter,
@@ -196,46 +198,48 @@ def observe_moe_batch(
             top_k,
             norm_topk_prob=renormalize_router_weights,
             valid_token_mask=valid_token_mask,
+            include_router_weights_full=include_full,
         )
 
     stacked = get_stacked_expert_weights(moe, adapter, device=device)
-    use_triton = backend in ("frea", "f2") and triton_runtime_available()
-    # FREA sub-backend from process policy (CLI / set_frea_backend / env).
     try:
-        from reap.kernels.triton_frea import get_frea_backend
+        use_triton = backend in ("frea", "f2") and triton_runtime_available()
+        # FREA sub-backend from process policy (CLI / set_frea_backend / env).
+        try:
+            from reap.kernels.triton_frea import get_frea_backend
 
-        frea_backend = get_frea_backend()
-    except Exception:
-        frea_backend = "auto"
-    pair_out = frea_activations(
-        flat_input,
-        router_pairs,
-        stacked["W_gate"],
-        stacked["W_up"],
-        stacked["W_down"],
-        act_fn=act_fn,
-        use_triton=use_triton,
-        frea_backend=frea_backend if use_triton else "pytorch",
-    )
+            frea_backend = get_frea_backend()
+        except Exception:
+            frea_backend = "auto"
+        pair_out = frea_activations(
+            flat_input,
+            router_pairs,
+            stacked["W_gate"],
+            stacked["W_up"],
+            stacked["W_down"],
+            act_fn=act_fn,
+            use_triton=use_triton,
+            frea_backend=frea_backend if use_triton else "pytorch",
+        )
 
-    if mask is not None:
-        router_logits = router_logits_full[mask]
-    else:
-        router_logits = router_logits_full
+        if mask is not None:
+            router_logits = router_logits_full[mask]
+        else:
+            router_logits = router_logits_full
 
-    f2_accumulate(
-        layer_state,
-        pair_out=pair_out,
-        router_pairs=router_pairs,
-        router_logits=router_logits,
-        num_experts=num_experts,
-        valid_token_mask=None,
-        renormalize_router_weights=False,
-        compute_routed_ca=compute_routed_ca,
-    )
-
-    # Drop F4 stack for this MoE (full path also limited to 1 entry in cache).
-    free_cache(moe)
+        f2_accumulate(
+            layer_state,
+            pair_out=pair_out,
+            router_pairs=router_pairs,
+            router_logits=router_logits,
+            num_experts=num_experts,
+            valid_token_mask=None,
+            renormalize_router_weights=False,
+            compute_routed_ca=compute_routed_ca,
+        )
+    finally:
+        # Drop F4 stack for this MoE (full path also limited to 1 entry in cache).
+        free_cache(moe)
 
     result: dict[str, Any] = {
         "selected_experts": router_pairs.selected_experts,

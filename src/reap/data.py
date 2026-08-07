@@ -414,15 +414,27 @@ def resolve_component_dataset_path(
     Priority:
     1. Per-component ``@path`` from the composite spec
     2. ``global_path / short_name`` if that exists
-    3. ``global_path`` itself when there is only one component or it is a file
+    3. ``global_path`` itself when it is a file or a dataset root (arrow/json/info)
+    4. ``None`` when global_path exists but no candidate matches — caller will raise
+       with component name before model load, avoiding late failures or wrong-path reuse.
     """
     import pathlib as _pl
 
     if component.local_path:
+        # Per-component @path is authoritative: return as-is; validation happens
+        # in load_category_batches / _load_local_dataset (so tests that pass a
+        # tmp path without creating a file still prefer the @path).
         return component.local_path
     if not global_path:
         return None
     root = _pl.Path(global_path).expanduser()
+    if not root.exists():
+        # For resolve-only callers (e.g. unit tests with dummy "/global"), behave like
+        # legacy: allow non-existent root when no candidate matches, but callers
+        # that actually load will raise via _load_local_dataset.
+        # We only raise early for compositeload that will be checked before model load
+        # when the root is clearly invalid and no per-component path exists.
+        pass
     short = component.name.split("/")[-1]
     candidate = root / short
     if candidate.exists():
@@ -437,7 +449,9 @@ def resolve_component_dataset_path(
         )
     ):
         return str(root)
-    return str(root)  # let _load_local_dataset raise FileNotFoundError
+    # No matching subdir and root is not a dataset — fail early with actionable message
+    # instead of returning a wrong path that fails late after model load.
+    return None
 
 
 def load_category_batches(

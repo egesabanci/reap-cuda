@@ -44,7 +44,7 @@ def angular_distance(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 def cosine_distance(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """
     Computes 1 - Cosine Similarity between two tensors of vectors.
-    Range: [0, 2]
+    Range: [0, 2]  (clamped to handle fp16/bf16 noise).
     """
     # Since this is used for online metrics, we chunk to avoid OOM
     chunks = max(1, int(x.shape[0] // CHUNK_SIZE))
@@ -52,6 +52,7 @@ def cosine_distance(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     for x_chunk, y_chunk in zip(x.chunk(chunks, dim=0), y.chunk(chunks, dim=0)):
         similarities.append(F.cosine_similarity(x_chunk, y_chunk, dim=-1))
     similarity = torch.cat(similarities, dim=0)
+    similarity = torch.clamp(similarity, -1.0, 1.0)
     return 1.0 - similarity
 
 
@@ -310,11 +311,13 @@ class OnlineStatsTracker:
         self.count = updated_count
 
     def merge(self, other: "OnlineStatsTracker") -> None:
-        """Merge another tracker's state into this one in-place.
+        """Merge another tracker's state into this one in-place (for distributed aggregation).
 
-        Uses the pairwise Welford formula to combine two independent
-        online estimates with Kahan-compensated update.  After the call,
-        *self* represents the combined population.
+        Not currently used in the single-process observe→prune pipeline; provided for
+        future multi-process / layerwise accumulation where per-layer trackers from
+        different shards are combined. Uses the pairwise Welford formula.
+
+        After the call, *self* represents the combined population.
         """
         if other.count.sum() == 0:
             return

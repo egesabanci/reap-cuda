@@ -154,9 +154,17 @@ class ObserverArgs:
         },
     )
     output_file_name: str = field(
-        default=f"observations_1024_cosine.pt",
-        metadata={"help": "Name of the output file for observer data."},
+        default="",
+        metadata={"help": "Name of the output file for observer data. Default is auto-generated as observations_b{batches}_{distance}.pt unless overridden."},
     )
+
+    def resolved_output_file_name(self) -> str:
+        if self.output_file_name:
+            return self.output_file_name
+        # Auto-generate from resolved settings to avoid misleading fixed name.
+        batches = getattr(self, "batches_per_category", 1024)
+        dist = getattr(self, "distance_measure", "cosine")
+        return f"observations_b{batches}_{dist}.pt"
     record_pruning_metrics_only: bool = field(
         default=True,
         metadata={
@@ -450,19 +458,19 @@ class EvalArgs:
     )
     run_evalplus: bool = field(
         default=False,
-        metadata={"help": "Request evaluation using evalplus (currently warned as unsupported)."},
+        metadata={"help": "Request evaluation using evalplus (experimental; not implemented — warns and skips)."},
     )
     run_livecodebench: bool = field(
         default=False,
-        metadata={"help": "Request evaluation using LiveCodeBench (currently warned as unsupported)."},
+        metadata={"help": "Request evaluation using LiveCodeBench (experimental; not implemented — warns and skips)."},
     )
     run_wildbench: bool = field(
         default=False,
-        metadata={"help": "Whether to run evaluation using wildbench."},
+        metadata={"help": "Request evaluation using wildbench (experimental; not implemented — warns and skips)."},
     )
     run_math: bool = field(
         default=False,
-        metadata={"help": "Whether to run evaluation using math tasks."},
+        metadata={"help": "Request evaluation using math evaluator (experimental; not implemented — warns and skips)."},
     )
 
     lm_eval_tasks: list[str] = field(
@@ -561,10 +569,16 @@ class PruneArgs:
         },
     )
     preserve_super_experts: bool = field(default=False, metadata={
-        "help": "Whether to preserve super experts when pruning. Excludes last 25%% of layers"
+        "help": "Whether to preserve super experts when pruning. Excludes last 25% of layers"
     })
     preserve_outliers: bool = field(default=False, metadata={
         "help": "Whether to preserve outlier experts when pruning, includes all layers"
+    })
+    skip_first: bool = field(default=False, metadata={
+        "help": "Whether to skip the first MoE layer when pruning (merge has same flag; prune historically touched all layers)."
+    })
+    skip_last: bool = field(default=False, metadata={
+        "help": "Whether to skip the last MoE layer when pruning."
     })
 
     # Legacy aliases for backward compatibility.

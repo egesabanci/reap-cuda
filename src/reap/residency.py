@@ -101,7 +101,13 @@ def host_memory_bytes() -> tuple[int, int]:
         out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True)
         total = int(out.strip())
         return total, total // 2
-    except Exception:
+    except Exception as e:
+        logger.warning(
+            "Failed to detect host RAM (psutil/proc/sysctl unavailable: %s); "
+            "using conservative fallback 16GiB total / 8GiB available. "
+            "Auto residency may mis-resolve; specify --residency explicitly.",
+            e,
+        )
         return 16 * 1024**3, 8 * 1024**3
 
 

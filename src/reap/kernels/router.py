@@ -64,6 +64,7 @@ def f5_router_pytorch(
     norm_topk_prob: bool = False,
     valid_token_mask: torch.Tensor | None = None,
     use_triton_softmax: bool = True,
+    include_router_weights_full: bool = True,
 ) -> RouterPairOutputs:
     """Build routed pair tensors on the same device as *router_logits*."""
     device = router_logits.device
@@ -71,21 +72,34 @@ def f5_router_pytorch(
     k = min(top_k, e)
 
     if use_triton_softmax:
-        routing_weights = softmax_rows(router_logits)
+        routing_weights = softmax_rows(router_logits) if include_router_weights_full else None
+        # Need selected experts; compute routing weights for topk even when full not needed
+        if routing_weights is None:
+            # Compute routing_weights temporarily for topk then discard
+            tmp_w = F.softmax(router_logits, dim=-1, dtype=torch.float32)
+            selected_vals, selected_experts = torch.topk(tmp_w, k, dim=-1)
+            routing_weights = None
+        else:
+            selected_vals, selected_experts = torch.topk(routing_weights, k, dim=-1)
     else:
-        routing_weights = F.softmax(router_logits, dim=-1, dtype=torch.float32)
-
-    selected_vals, selected_experts = torch.topk(routing_weights, k, dim=-1)
+        if include_router_weights_full:
+            routing_weights = F.softmax(router_logits, dim=-1, dtype=torch.float32)
+            selected_vals, selected_experts = torch.topk(routing_weights, k, dim=-1)
+        else:
+            routing_weights = None
+            tmp_w = F.softmax(router_logits, dim=-1, dtype=torch.float32)
+            selected_vals, selected_experts = torch.topk(tmp_w, k, dim=-1)
     selected_experts = selected_experts.to(device)
 
     if norm_topk_prob and selected_experts.numel() > 0:
         topk_sum = selected_vals.sum(dim=-1, keepdim=True).clamp_min(
-            torch.finfo(routing_weights.dtype).eps
+            torch.finfo(torch.float32).eps
         )
-        routing_weights = routing_weights / topk_sum
-        routing_weights = torch.clamp(
-            routing_weights, min=torch.finfo(routing_weights.dtype).eps
-        )
+        if routing_weights is not None:
+            routing_weights = routing_weights / topk_sum
+            routing_weights = torch.clamp(
+                routing_weights, min=torch.finfo(routing_weights.dtype).eps
+            )
         selected_vals = selected_vals / topk_sum
 
     pair_token_idx = torch.arange(t, device=device).repeat_interleave(k)
@@ -99,7 +113,8 @@ def f5_router_pytorch(
         pair_expert_idx = pair_expert_idx[keep]
         pair_router_w = pair_router_w[keep]
         selected_experts = selected_experts[mask]
-        routing_weights = routing_weights[mask]
+        if routing_weights is not None:
+            routing_weights = routing_weights[mask]
 
     if pair_expert_idx.numel() == 0:
         pair_perm = pair_expert_idx
@@ -130,6 +145,7 @@ def f5_router(
     *,
     norm_topk_prob: bool = False,
     valid_token_mask: torch.Tensor | None = None,
+    include_router_weights_full: bool = True,
 ) -> RouterPairOutputs:
     """F5 entry: Triton softmax when eligible, PyTorch top-k + CSR always."""
     return f5_router_pytorch(
@@ -138,6 +154,7 @@ def f5_router(
         norm_topk_prob=norm_topk_prob,
         valid_token_mask=valid_token_mask,
         use_triton_softmax=True,
+        include_router_weights_full=include_router_weights_full,
     )
 
 

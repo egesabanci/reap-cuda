@@ -97,6 +97,8 @@ def hierarchical_clustering(
     method: str,
     n_clusters: int,
 ):
+    # Clone before in-place diagonal clear to avoid mutating caller's tensor.
+    distances = distances.clone()
     condensed_dist = squareform(distances.fill_diagonal_(0))
     all_clusters = linkage(condensed_dist, method=method)
     cluster_labels = linkage_to_labels(all_clusters, n_clusters)
