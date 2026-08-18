@@ -429,6 +429,18 @@ class Qwen3_5MoeModelAdapter(Qwen3MoeModelAdapter):
     def hook_regex(self) -> str:
         return "Qwen3_5MoeSparseMoeBlock"
 
+    def renormalizes_router_weights(self, config) -> bool:
+        """Qwen3.5/3.6 MoE always normalises top-k router weights.
+
+        ``Qwen3_5MoeTopKRouter.forward`` does
+        ``router_top_value /= router_top_value.sum(dim=-1, keepdim=True)``
+        unconditionally, and ``norm_topk_prob`` is absent from these configs, so
+        the usual ``getattr(config, "norm_topk_prob", False)`` probe answers False
+        for a model that renormalises on every forward pass. Saliency must be
+        computed under the routing semantics the model actually uses.
+        """
+        return True
+
 
 class Llama4MoeModelAdapter:
     """Llama4-MoE adapter for HuggingFace-style fused expert blocks.
