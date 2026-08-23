@@ -93,10 +93,13 @@ def _compute_pairwise_cooccurrence(
     if selected_experts.numel() == 0:
         return co
     # selected_experts (T, k) -> one-hot (T, E) then co = one_hot.T @ one_hot
+    # CUDA has no integer GEMM kernel (addmm_cuda doesn't support Long), so the
+    # matmul must run in float; counts stay exact in float32 well past any
+    # realistic T (float32 represents integers exactly up to 2^24 ~= 16.8M).
     t = selected_experts.shape[0]
-    one_hot = torch.zeros(t, num_experts, device=device, dtype=torch.long)
-    one_hot.scatter_(1, selected_experts.to(torch.long), 1)
-    co = one_hot.T @ one_hot
+    one_hot = torch.zeros(t, num_experts, device=device, dtype=torch.float32)
+    one_hot.scatter_(1, selected_experts.to(torch.long), 1.0)
+    co = (one_hot.T @ one_hot).round().to(torch.long)
     return co
 
 
