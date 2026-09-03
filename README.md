@@ -23,6 +23,14 @@
 
 </div>
 
+> **Fork of [`egesabanci/reap-cuda`](https://github.com/egesabanci/reap-cuda).**
+> This fork carries one fix for `qwen3_5_moe`-class MoEs (KAT-Coder-V2.5, Ornith-1.5):
+> the router-renormalization state is detected from the loaded adapter rather than the
+> config, and the pruning-metrics one-hot is cast to float before the matmul (CUDA has
+> no integer GEMM). Submitted upstream as
+> [`egesabanci/reap-cuda#92`](https://github.com/egesabanci/reap-cuda/pull/92).
+> Everything else on this page is upstream's documentation.
+
 REAP CUDA compresses HuggingFace Mixture-of-Experts LLMs by **pruning** or
 **merging** routed experts. A short calibration pass records router-weighted
 activation statistics; low-saliency experts are removed (or clustered and fused)
