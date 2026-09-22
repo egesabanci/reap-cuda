@@ -217,6 +217,24 @@ class LayerwiseMoEObserver:
         # Forward signature cache per block
         self._forward_signature_cache: Dict[int, Tuple[set[str], bool]] = {}
 
+        # Per-block layer_types (e.g. "full_attention" vs "linear_attention" on
+        # hybrid Gated-DeltaNet + attention models). The replay cache only ever
+        # captures a single attention_mask (from block 0's real forward pass),
+        # which is the correct format for block 0's own layer_type but WRONG
+        # for any other layer_type present in the model - reusing it verbatim
+        # produces a dtype/shape mismatch the first time a block of a
+        # different type is reached. self._extra_type_masks holds additional
+        # per-batch masks captured (via the same real-forward-pass technique)
+        # for every other distinct layer_type, so _forward_block can select
+        # the type-correct mask instead of always replaying block 0's.
+        text_cfg = getattr(self.config, "text_config", self.config)
+        layer_types = getattr(text_cfg, "layer_types", None)
+        if layer_types and len(layer_types) >= len(self.blocks):
+            self._block_layer_types: Optional[List[str]] = list(layer_types[: len(self.blocks)])
+        else:
+            self._block_layer_types = None
+        self._extra_type_masks: Dict[str, List[Optional[torch.Tensor]]] = {}
+
         logger.info(
             f"LayerwiseMoEObserver initialized with {len(self.block_names)} blocks"
         )
@@ -368,20 +386,33 @@ class LayerwiseMoEObserver:
             self.currently_loaded_block_idx = -1
             cleanup_memory(synchronize=False)
 
-    def _capture_first_block_inputs(self, data_batches: List[torch.Tensor]):
+    def _capture_first_block_inputs(
+        self,
+        data_batches: List[torch.Tensor],
+        entry_block_idx: int = 0,
+        mask_only: bool = False,
+    ) -> Optional[List[Optional[torch.Tensor]]]:
         """
         Run calibration batches just far enough to cache the tensors entering
-        block 0.
+        the entry block (block 0 by default).
 
         Args:
             data_batches: Calibration batches or token tensors
+            entry_block_idx: Which block to hook and capture inputs for. Only
+                block 0's capture seeds the replay cache (hidden_states +
+                kwargs); other indices are used with mask_only=True to grab
+                the attention_mask format for a different layer_type (see
+                self._extra_type_masks).
+            mask_only: If True, don't touch self.replay_cache - just return
+                the captured attention_mask per batch, in batch order.
         """
         if not self.blocks:
             raise ValueError("Layerwise replay requires at least one transformer block")
 
-        self.replay_cache.clear()
+        if not mask_only:
+            self.replay_cache.clear()
 
-        entry_block = self.blocks[0]
+        entry_block = self.blocks[entry_block_idx]
         cpu_device = torch.device("cpu")
         captured_batches: List[ReplayBatch] = []
 
@@ -559,6 +590,13 @@ class LayerwiseMoEObserver:
         finally:
             hook_handle.remove()
 
+        if mask_only:
+            if not captured_batches:
+                raise ValueError(
+                    f"Mask capture at block {entry_block_idx} did not observe any batches"
+                )
+            return [batch.attention_mask for batch in captured_batches]
+
         for batch in captured_batches:
             self.replay_cache.append(
                 inputs=batch.inputs,
@@ -571,6 +609,41 @@ class LayerwiseMoEObserver:
 
         if not self.replay_cache:
             raise ValueError("Replay cache did not capture any first-block inputs")
+        return None
+
+    def _capture_extra_type_masks(self, data_batches: List[torch.Tensor]) -> None:
+        """Capture attention_mask separately for every non-default layer_type.
+
+        The replay cache only ever holds block 0's captured attention_mask
+        (correct for block 0's own layer_type). On a hybrid model - e.g.
+        Gated-DeltaNet ("linear_attention") blocks interleaved with real
+        self-attention ("full_attention") blocks - reusing that single mask
+        for every block is wrong the moment a block of a different type is
+        reached (the two types need differently-shaped/typed masks; SDPA
+        rejects the linear_attention-formatted one outright). This runs the
+        same real-forward capture technique once more per extra distinct
+        type, so _forward_block can select the type-correct mask.
+        """
+        self._extra_type_masks = {}
+        if not self._block_layer_types:
+            return
+
+        default_type = self._block_layer_types[0]
+        seen_types = {default_type}
+        for block_idx, block_type in enumerate(self._block_layer_types):
+            if block_type in seen_types:
+                continue
+            seen_types.add(block_type)
+            logger.info(
+                "Capturing attention_mask for layer_type=%s from block %s "
+                "(differs from block 0's layer_type=%s)",
+                block_type,
+                block_idx,
+                default_type,
+            )
+            self._extra_type_masks[block_type] = self._capture_first_block_inputs(
+                data_batches, entry_block_idx=block_idx, mask_only=True
+            )
 
     @classmethod
     def _sanitize_cached_block_kwargs(cls, kwargs: Dict[str, Any]) -> Dict[str, Any]:
@@ -816,6 +889,25 @@ class LayerwiseMoEObserver:
                 )
                 attention_mask = block_kwargs.get("attention_mask", None)
 
+                if self._block_layer_types is not None:
+                    this_type = self._block_layer_types[block_idx]
+                    default_type = self._block_layer_types[0]
+                    if this_type != default_type:
+                        type_masks = self._extra_type_masks.get(this_type)
+                        if type_masks is None:
+                            raise ValueError(
+                                f"No captured attention_mask for layer_type={this_type} "
+                                f"(block {block_idx}); _capture_extra_type_masks did not "
+                                "run or missed this type"
+                            )
+                        typed_mask = type_masks[batch_idx]
+                        attention_mask = (
+                            typed_mask.to(target_device)
+                            if torch.is_tensor(typed_mask)
+                            else typed_mask
+                        )
+                        block_kwargs["attention_mask"] = attention_mask
+
                 block_kwargs = self._build_replay_kwargs(block_idx, block_kwargs)
                 if before_forward is not None:
                     before_forward()
@@ -935,6 +1027,7 @@ class LayerwiseMoEObserver:
         )
 
         self._capture_first_block_inputs(data_batches)
+        self._capture_extra_type_masks(data_batches)
 
         for block_idx in range(len(self.blocks)):
             moe_module = self._find_moe_module_in_block(block_idx)

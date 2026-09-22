@@ -49,6 +49,43 @@ def cache_size() -> int:
     return 1 if _CACHED_STACK is not None else 0
 
 
+def _materialize_offloaded(module: nn.Module) -> list[tuple[nn.Module, Any]]:
+    """Force any accelerate-offloaded (meta-device) weights under `module`
+    onto their real execution device.
+
+    accelerate's AlignDevicesHook normally does this automatically around a
+    module's own forward call (materialize in pre_forward, offload again in
+    post_forward - see accelerate.hooks.add_hook_to_module's new_forward).
+    get_stacked_expert_weights below reads .weight/.gate_up_proj/.down_proj
+    tensors directly instead of calling the owning module's forward, so for
+    any block whose experts accelerate chose to disk/CPU-offload (not every
+    block - accelerate's device_map="auto" placement is memory-driven and
+    RAM-resident blocks never hit this), those tensors are still on `meta`
+    by the time this runs, and a plain `.to(real_device)` on a meta tensor
+    raises `NotImplementedError: Cannot copy out of meta tensor; no data!`.
+
+    Walks every submodule (not just `module` itself) since accelerate may
+    have attached hooks at a finer granularity than `module` (e.g. per
+    expert). Returns the (submodule, hook) pairs actually materialized, to
+    be released again via _release_offloaded once the read is done -
+    callers MUST do so promptly (try/finally) to avoid holding every
+    offloaded block's weights in real memory at once.
+    """
+    materialized: list[tuple[nn.Module, Any]] = []
+    for m in module.modules():
+        hook = getattr(m, "_hf_hook", None)
+        if hook is not None and getattr(hook, "offload", False):
+            hook.pre_forward(m)
+            materialized.append((m, hook))
+    return materialized
+
+
+def _release_offloaded(materialized: list[tuple[nn.Module, Any]]) -> None:
+    """Undo _materialize_offloaded, returning each module's tensors to meta."""
+    for m, hook in materialized:
+        hook.post_forward(m, None)
+
+
 def _source_expert_weight(moe: nn.Module, attrs: dict[str, Any]) -> torch.Tensor:
     """Return one canonical source expert-weight tensor for this MoE layer.
 
@@ -116,33 +153,47 @@ def get_stacked_expert_weights(
         _CACHED_STACK = None
         _CACHED_MOE_REF = None
 
-    if attrs["fused"]:
-        exps = getattr(moe, attrs["experts"])
-        gate_up = exps.gate_up_proj  # Qwen/LFM2: (E, 2I, H); Llama4: (E, H, 2I)
-        down = exps.down_proj
-        if convention == "bmm":
-            # Llama4: gate_up (E, H, 2I) -> split last dim, transpose to (E, I, H)
-            e, h, two_i = gate_up.shape
-            i = two_i // 2
-            W_gate = gate_up[..., :i].transpose(-1, -2).contiguous()  # (E, I, H)
-            W_up = gate_up[..., i:].transpose(-1, -2).contiguous()
-            # down is (E, I, H) bmm -> need (E, H, I) for F.linear
-            W_down = down.transpose(-1, -2).contiguous()
+    # See _materialize_offloaded's docstring: moe's expert weights may still
+    # be on meta here (accelerate re-offloaded them once the owning block's
+    # forward call already returned, which happens before any code in this
+    # module ever runs). Materialize for the duration of the read below,
+    # then release - every path out of this block must go through the
+    # finally so an offloaded block's weights never linger in real memory.
+    materialized = _materialize_offloaded(moe)
+    try:
+        if attrs["fused"]:
+            exps = getattr(moe, attrs["experts"])
+            gate_up = exps.gate_up_proj  # Qwen/LFM2: (E, 2I, H); Llama4: (E, H, 2I)
+            down = exps.down_proj
+            if convention == "bmm":
+                # Llama4: gate_up (E, H, 2I) -> split last dim, transpose to (E, I, H)
+                e, h, two_i = gate_up.shape
+                i = two_i // 2
+                W_gate = gate_up[..., :i].transpose(-1, -2).contiguous()  # (E, I, H)
+                W_up = gate_up[..., i:].transpose(-1, -2).contiguous()
+                # down is (E, I, H) bmm -> need (E, H, I) for F.linear
+                W_down = down.transpose(-1, -2).contiguous()
+            else:
+                # Linear: gate_up (E, 2I, H)
+                i = gate_up.shape[1] // 2
+                W_gate = gate_up[:, :i, :].contiguous()
+                W_up = gate_up[:, i:, :].contiguous()
+                W_down = down.contiguous()
         else:
-            # Linear: gate_up (E, 2I, H)
-            i = gate_up.shape[1] // 2
-            W_gate = gate_up[:, :i, :].contiguous()
-            W_up = gate_up[:, i:, :].contiguous()
-            W_down = down.contiguous()
-    else:
-        experts = getattr(moe, attrs["experts"])  # ModuleList
-        W_gate = torch.stack(
-            [getattr(e, attrs["gate_proj"]).weight for e in experts]
-        )
-        W_up = torch.stack([getattr(e, attrs["up_proj"]).weight for e in experts])
-        W_down = torch.stack(
-            [getattr(e, attrs["down_proj"]).weight for e in experts]
-        )
+            experts = getattr(moe, attrs["experts"])  # ModuleList
+            W_gate = torch.stack(
+                [getattr(e, attrs["gate_proj"]).weight for e in experts]
+            )
+            W_up = torch.stack([getattr(e, attrs["up_proj"]).weight for e in experts])
+            W_down = torch.stack(
+                [getattr(e, attrs["down_proj"]).weight for e in experts]
+            )
+    finally:
+        # W_gate/W_up/W_down above are always .contiguous()/torch.stack()
+        # results - independent copies, not views into moe's own storage -
+        # so releasing (setting moe's originals back to meta) here is safe
+        # and does not invalidate them.
+        _release_offloaded(materialized)
 
     if requested_device != source_weight.device or requested_dtype != source_weight.dtype:
         W_gate = W_gate.to(device=requested_device, dtype=requested_dtype)
