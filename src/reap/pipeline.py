@@ -114,9 +114,18 @@ def _setup_observer(model, obs_args):
         )
     first_moe_layer = adapter.layers(model)[moe_layer_indices[0]]
 
+    # Ask the adapter what this architecture does; the config is not always able
+    # to answer. Qwen3.5 MoE renormalises unconditionally in the router forward
+    # while omitting norm_topk_prob from config.json, so the bare getattr probe
+    # silently disables renormalisation for a model that always renormalises.
+    _declared = getattr(adapter, "renormalizes_router_weights", None)
+    if _declared is not None:
+        _model_renormalizes = bool(_declared(model.config))
+    else:
+        _model_renormalizes = bool(getattr(model.config, "norm_topk_prob", False))
+
     renormalize_router_weights = (
-        getattr(model.config, "norm_topk_prob", False)
-        and obs_args.renormalize_router_weights
+        _model_renormalizes and obs_args.renormalize_router_weights
     )
     if renormalize_router_weights:
         logger.info("Renormalizing topk router weights to sum to 1.")
